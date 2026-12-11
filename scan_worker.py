@@ -6,7 +6,7 @@ from PySide6.QtCore import QThread, Signal
 import yt_dlp
 
 from app_constants import AUTO_BROWSERS, BROWSER_MAP, DEFAULT_UA, get_random_user_agent, get_js_runtime, cookies_file
-from site_utils import detect_site, is_bilibili_url, is_youtube_url, normalize_url, is_drama_url
+from site_utils import detect_site, is_bilibili_url, is_youtube_url, normalize_url, is_drama_url, normalize_bilibili_part_title
 import bilibili_patch
 bilibili_patch.patch_bilibili_extractor()
 bilibili_patch.patch_bilibili_space_titles()
@@ -314,12 +314,20 @@ class ScanWorker(QThread):
                         pass
 
             if "entries" in info and info["entries"]:
+                parent_title = info.get("title") or ""
+                parent_thumb = info.get("thumbnail") or ""
                 for entry in info["entries"]:
                     if entry:
-                        t = entry.get("title", "Unknown")
                         u = entry.get("url") or entry.get("webpage_url") or self.url
+                        t = entry.get("title") or ""
+                        if not t:
+                            if is_bilibili_url(u) and parent_title:
+                                t = normalize_bilibili_part_title(parent_title, u)
+                            else:
+                                t = "Unknown"
                         video_id = entry.get("id", "")
-                        th = self._fix_thumb(entry.get("thumbnail", ""), u, video_id)
+                        raw_thumb = entry.get("thumbnail") or (parent_thumb if is_bilibili_url(u) else "")
+                        th = self._fix_thumb(raw_thumb, u, video_id)
                         e_formats = self._extract_formats_data(entry) or formats_data
                         self.found_item.emit(t, u, th, heights, e_formats)
             else:

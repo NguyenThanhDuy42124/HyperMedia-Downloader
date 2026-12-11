@@ -33,18 +33,22 @@
   // Trích xuất toàn bộ thông tin video đang active / modal đang mở (Đặc biệt xử lý chính xác trang Profile tác giả)
   function getActiveVideoData() {
     const pageUrl = window.location.href;
+    const curHost = (window.location.hostname || '').toLowerCase();
+    const isDouyinPage = curHost.includes('douyin.com') || curHost.includes('iesdouyin.com');
     let awemeId = null;
 
-    // 1. Kiểm tra URL xem có modal_id hoặc vid hoặc video ID không
-    const modalMatch = pageUrl.match(/[?&]modal_id=(\d+)/) ||
-                       pageUrl.match(/[?&]vid=(\d+)/) ||
-                       pageUrl.match(/[?&]video_id=(\d+)/);
-    if (modalMatch) {
-      awemeId = modalMatch[1];
-    } else {
-      const vidMatch = pageUrl.match(/\/video\/(\d+)/);
-      if (vidMatch) {
-        awemeId = vidMatch[1];
+    // 1. Chỉ trích xuất awemeId trên Douyin (tránh bắt nhầm vid= hoặc /video/ của Bilibili)
+    if (isDouyinPage) {
+      const modalMatch = pageUrl.match(/[?&]modal_id=(\d+)/) ||
+                         pageUrl.match(/[?&]vid=(\d+)/) ||
+                         pageUrl.match(/[?&]video_id=(\d+)/);
+      if (modalMatch) {
+        awemeId = modalMatch[1];
+      } else {
+        const vidMatch = pageUrl.match(/\/video\/(\d+)/);
+        if (vidMatch) {
+          awemeId = vidMatch[1];
+        }
       }
     }
 
@@ -491,13 +495,166 @@
     return ssrAwemeMap;
   }
 
+  function _parseUrlParts(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return null;
+    const s = rawUrl.trim();
+    const m = s.match(/^(https?:)\/\/([^/?#]+)(\/[^?#]*)?(\?[^#]*)?(?:#.*)?$/i);
+    if (!m) return null;
+    return {
+      scheme: m[1].toLowerCase(),
+      host: m[2].toLowerCase().split(':')[0],
+      path: m[3] || '/',
+      query: m[4] || ''
+    };
+  }
+
+  function _getQueryParam(queryStr, key) {
+    if (!queryStr) return '';
+    const q = queryStr.replace(/^\?/, '');
+    if (!q) return '';
+    let found = '';
+    for (const part of q.split('&')) {
+      if (!part) continue;
+      const eqIdx = part.indexOf('=');
+      const k = eqIdx >= 0 ? part.slice(0, eqIdx) : part;
+      const v = eqIdx >= 0 ? part.slice(eqIdx + 1) : '';
+      if (k === key) {
+        try {
+          found = decodeURIComponent(v.replace(/\+/g, ' '));
+        } catch (e) {
+          found = v;
+        }
+      }
+    }
+    return found;
+  }
+
+  function _resolveUrlParts(rawHref, pageUrl) {
+    if (!rawHref || typeof rawHref !== 'string') return null;
+    const trimmed = rawHref.trim();
+    if (!trimmed || trimmed.startsWith('#') || /^(?:javascript|mailto|data|tel):/i.test(trimmed)) {
+      return null;
+    }
+    if (/^https?:\/\//i.test(trimmed)) {
+      return _parseUrlParts(trimmed);
+    }
+    const base = _parseUrlParts(pageUrl || (typeof window !== 'undefined' && window.location ? window.location.href : ''));
+    if (!base) return null;
+
+    if (trimmed.startsWith('//')) {
+      return _parseUrlParts(`${base.scheme}${trimmed}`);
+    }
+    if (trimmed.startsWith('?')) {
+      const qOnly = trimmed.split('#')[0];
+      return { scheme: base.scheme, host: base.host, path: base.path, query: qOnly };
+    }
+    const cleanRel = trimmed.split('#')[0];
+    const qPos = cleanRel.indexOf('?');
+    let relPath = qPos >= 0 ? cleanRel.slice(0, qPos) : cleanRel;
+    const relQuery = qPos >= 0 ? cleanRel.slice(qPos) : '';
+    if (!relPath.startsWith('/')) {
+      const slashIdx = base.path.lastIndexOf('/');
+      const dirPath = slashIdx >= 0 ? base.path.slice(0, slashIdx + 1) : '/';
+      relPath = dirPath + relPath;
+    }
+    return { scheme: base.scheme, host: base.host, path: relPath, query: relQuery };
+  }
+
+  function resolveCollectedMediaUrl(rawHref, pageUrl) {
+    const trimmed = (rawHref || '').trim();
+    const resolved = _resolveUrlParts(trimmed, pageUrl);
+    if (!resolved) return null;
+
+    const base = _parseUrlParts(pageUrl || (typeof window !== 'undefined' && window.location ? window.location.href : ''));
+    const host = resolved.host;
+    const path = resolved.path;
+    const query = resolved.query;
+
+    // === BILIBILI (kiểm tra trước Douyin theo domain đích để không bắt nhầm link tương đối /video/ hay vid=) ===
+    if (host === 'bilibili.com' || host.endsWith('.bilibili.com')) {
+      const mPath = path.match(/\/video\/(BV[0-9A-Za-z]+|av\d+)/i);
+      const rawP = _getQueryParam(query, 'p').trim();
+      const validP = rawP && /^[1-9]\d*$/.test(rawP) ? String(parseInt(rawP, 10)) : '';
+
+      let bvid = mPath ? mPath[1] : null;
+      if (bvid && bvid.toLowerCase().startsWith('bv')) {
+        bvid = 'BV' + bvid.slice(2);
+      } else if (bvid) {
+        bvid = bvid.toLowerCase();
+      }
+
+      if (!bvid) return null;
+      // Chỉ giữ BV từ trang hiện tại nếu link là query tương đối (?p=N) thực sự trỏ tới một phần hợp lệ
+      if (trimmed.startsWith('?') && !validP) {
+        return null;
+      }
+
+      const canonicalUrl = validP
+        ? `https://www.bilibili.com/video/${bvid}?p=${validP}`
+        : `https://www.bilibili.com/video/${bvid}`;
+      const itemKey = validP ? `bili:${bvid}#p${validP}` : `bili:${bvid}`;
+      return { platform: 'bilibili', canonicalUrl, itemKey, awemeId: '' };
+    }
+
+    // === DOUYIN (chỉ áp dụng khi hostname thật là douyin.com / iesdouyin.com) ===
+    if (host === 'douyin.com' || host.endsWith('.douyin.com') || host === 'iesdouyin.com' || host.endsWith('.iesdouyin.com')) {
+      const mVid = path.match(/\/video\/(\d+)/);
+      const modalId = _getQueryParam(query, 'modal_id').trim();
+      const vidParam = _getQueryParam(query, 'vid').trim();
+      const dyId = (mVid && mVid[1]) || (/^\d+$/.test(modalId) ? modalId : '') || (/^\d+$/.test(vidParam) ? vidParam : '');
+      if (dyId) {
+        return {
+          platform: 'douyin',
+          canonicalUrl: `https://www.douyin.com/video/${dyId}`,
+          itemKey: `douyin:${dyId}`,
+          awemeId: dyId
+        };
+      }
+      return null;
+    }
+
+    // === TIKTOK ===
+    if (host === 'tiktok.com' || host.endsWith('.tiktok.com')) {
+      const mTk = path.match(/\/video\/(\d+)/);
+      if (mTk) {
+        return {
+          platform: 'tiktok',
+          canonicalUrl: `https://www.tiktok.com/@user/video/${mTk[1]}`,
+          itemKey: `tiktok:${mTk[1]}`,
+          awemeId: mTk[1]
+        };
+      }
+      return null;
+    }
+
+    // === YOUTUBE ===
+    if (host === 'youtube.com' || host.endsWith('.youtube.com')) {
+      if (path === '/watch') {
+        const v = _getQueryParam(query, 'v').trim();
+        if (v) {
+          const u = `https://www.youtube.com/watch?v=${v}`;
+          return { platform: 'youtube', canonicalUrl: u, itemKey: u, awemeId: '' };
+        }
+      } else if (path.startsWith('/shorts/')) {
+        const u = `https://${host}${path}`;
+        return { platform: 'youtube', canonicalUrl: u, itemKey: u, awemeId: '' };
+      }
+      return null;
+    }
+
+    return null;
+  }
+
   // 6. Thu thập video hiện tại trên DOM kèm đầy đủ Tiêu Đề và Thumbnail
   function collectCurrentItems(itemMap) {
     const ssrMap = parseSsrData();
+    const pageUrl = (typeof window !== 'undefined' && window.location) ? window.location.href : '';
 
     // Hỗ trợ tất cả các dạng selector card trên Douyin, Bilibili, YouTube, TikTok
     const selectors = [
       'a[href*="/video/"]',
+      'a[href*="?p="]',
+      'a[href*="&p="]',
       'a[href*="modal_id="]',
       'a[href*="vid="]',
       '[data-e2e="user-post-item"]',
@@ -511,40 +668,17 @@
     elements.forEach(el => {
       let href = el.getAttribute('href') || el.href || '';
       if (!href) {
-        const subA = el.querySelector('a[href*="/video/"], a[href*="modal_id="], a[href*="vid="], a[href*="/watch?v="], a[href*="/shorts/"]');
+        const subA = el.querySelector('a[href*="/video/"], a[href*="?p="], a[href*="&p="], a[href*="modal_id="], a[href*="vid="], a[href*="/watch?v="], a[href*="/shorts/"]');
         if (subA) href = subA.getAttribute('href') || subA.href || '';
       }
       if (!href) return;
 
-      let canonicalUrl = '';
-      let awemeId = '';
+      const resolved = resolveCollectedMediaUrl(href, pageUrl);
+      if (!resolved) return;
 
-      // === DOUYIN / TIKTOK ===
-      if (href.includes('douyin.com') || (!href.includes('http') && (href.includes('/video/') || href.includes('modal_id=') || href.includes('vid=')))) {
-        const m = href.match(/\/video\/(\d+)/) || href.match(/[?&]modal_id=(\d+)/) || href.match(/[?&]vid=(\d+)/);
-        if (m) {
-          awemeId = m[1];
-          canonicalUrl = `https://www.douyin.com/video/${m[1]}`;
-        }
-      } else if (href.includes('tiktok.com')) {
-        const m = href.match(/\/video\/(\d+)/);
-        if (m) {
-          awemeId = m[1];
-          canonicalUrl = `https://www.tiktok.com/@user/video/${m[1]}`;
-        }
-      }
-      // === BILIBILI ===
-      else if (href.includes('bilibili.com') || href.includes('/video/BV')) {
-        const m = href.match(/\/video\/(BV[a-zA-Z0-9]+)/);
-        if (m) canonicalUrl = `https://www.bilibili.com/video/${m[1]}`;
-      }
-      // === YOUTUBE ===
-      else if (href.includes('youtube.com') || href.includes('/watch?v=') || href.includes('/shorts/')) {
-        if (href.includes('watch?v=')) canonicalUrl = href.split('&')[0];
-        else if (href.includes('/shorts/')) canonicalUrl = href.split('?')[0];
-      }
-
-      if (!canonicalUrl) return;
+      const canonicalUrl = resolved.canonicalUrl;
+      const itemKey = resolved.itemKey || canonicalUrl;
+      const awemeId = resolved.awemeId || '';
 
       // Tìm container của card để trích xuất Title và Thumbnail
       const cardEl = el.closest('[data-e2e="user-post-item"]') ||
@@ -624,8 +758,8 @@
 
       const targetUrl = streamUrl || canonicalUrl;
 
-      if (!itemMap.has(canonicalUrl)) {
-        itemMap.set(canonicalUrl, {
+      if (!itemMap.has(itemKey)) {
+        itemMap.set(itemKey, {
           url: targetUrl,
           canonicalUrl: canonicalUrl,
           title: title || (awemeId ? `Douyin Video ${awemeId}` : ''),
@@ -633,7 +767,7 @@
           awemeId: awemeId
         });
       } else {
-        const existing = itemMap.get(canonicalUrl);
+        const existing = itemMap.get(itemKey);
         if (streamUrl && (!existing.url || existing.url.includes('douyin.com/video/') || existing.url.includes('tiktok.com/@'))) {
           existing.url = streamUrl;
         }
@@ -834,6 +968,11 @@
       sendResponse({ status: 'ok' });
     }
   });
+
+  if (typeof globalThis !== 'undefined' && globalThis.__HM_TEST__) {
+    globalThis.__HM_TEST__.resolveCollectedMediaUrl = resolveCollectedMediaUrl;
+    globalThis.__HM_TEST__.collectCurrentItems = collectCurrentItems;
+  }
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', createFloatingControls);

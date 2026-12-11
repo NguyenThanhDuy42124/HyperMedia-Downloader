@@ -201,6 +201,115 @@ def is_bilibili_url(url):
     return "bilibili.com" in u or "b23.tv" in u
 
 
+_BILI_SINGLE_RE = re.compile(r"(?:/video/(BV[0-9A-Za-z]+|av\d+)|/bangumi/play/(ep\d+))", re.I)
+_BILI_PART_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])[pP]0*(\d+)(?![A-Za-z0-9])")
+
+
+def is_bilibili_single_video_url(url):
+    """Kiểm tra URL có phải 1 video/tập đơn lẻ của Bilibili (không phải space/playlist/series)."""
+    if not is_bilibili_url(url):
+        return False
+    u = str(url).strip()
+    u_low = u.lower()
+    if any(k in u_low for k in ("space.bilibili.com", "/lists", "/favlist", "/medialist", "/channel/")):
+        return False
+    return bool(_BILI_SINGLE_RE.search(u) or "b23.tv/" in u_low)
+
+
+def extract_bilibili_identity(url):
+    """Trích xuất danh tính (video_id, part_num) hợp lệ từ URL Bilibili.
+
+    part_num chỉ nhận số nguyên dương >= 1 từ tham số query ?p=... / &p=....
+    Trả về (None, None) nếu không phải URL Bilibili.
+    """
+    if not is_bilibili_url(url):
+        return None, None
+    u = str(url).strip()
+    vid = None
+    m_vid = _BILI_SINGLE_RE.search(u)
+    if m_vid:
+        vid = m_vid.group(1) or m_vid.group(2)
+        if vid and vid.lower().startswith("bv"):
+            vid = "BV" + vid[2:]
+        elif vid:
+            vid = vid.lower()
+    else:
+        m_b23 = re.search(r"b23\.tv/([0-9A-Za-z]+)", u, re.I)
+        if m_b23:
+            vid = m_b23.group(1)
+
+    part_num = None
+    try:
+        from urllib.parse import urlparse, parse_qs
+        qs = parse_qs(urlparse(u).query)
+        p_vals = [str(v).strip() for v in (qs.get("p") or []) if str(v).strip()]
+        if p_vals:
+            last_p = p_vals[-1]
+            if re.fullmatch(r"[1-9]\d*", last_p):
+                part_num = int(last_p)
+    except Exception:
+        pass
+    return vid, part_num
+
+
+def normalize_bilibili_part_title(title, url):
+    """Chuẩn hóa nhãn phần pNN trong tiêu đề bám sát tham số p hợp lệ của URL Bilibili.
+
+    - Nếu URL có p hợp lệ: sửa nhãn phần sai/trùng thành đúng 1 lần p{N:02d}.
+    - Nếu URL thiếu p hoặc p không hợp lệ: giữ nguyên title, không tự gán phần mới.
+    """
+    text = (title or "").strip()
+    if not text or text == "Unknown" or not is_bilibili_url(url):
+        return text
+
+    _, part_num = extract_bilibili_identity(url)
+    if part_num is None:
+        return text
+
+    expected_tag = f"p{part_num:02d}"
+    matches = list(_BILI_PART_TOKEN_RE.finditer(text))
+    if len(matches) == 1 and int(matches[0].group(1)) == part_num:
+        # Chuẩn hóa lại đúng 1 token thành pNN (vd p9 -> p09) mà giữ nguyên ngữ cảnh
+        start, end = matches[0].span()
+        return (text[:start] + expected_tag + text[end:]).strip()
+
+    cleaned = _BILI_PART_TOKEN_RE.sub("", text)
+    cleaned = re.sub(r"\(\s*\)|\[\s*\]", "", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    cleaned = re.sub(r"(?:\s*[-–—_:]\s*)+$", "", cleaned).strip()
+    if not cleaned:
+        return expected_tag
+    return f"{cleaned} {expected_tag}"
+
+
+def truncate_stem_preserving_part(stem, part_num=None, max_len=140):
+    """Làm sạch ký tự cấm Windows và cắt tên file dài nhưng vẫn giữ nhãn pNN."""
+    cleaned = "".join(c for c in (stem or "") if c not in r'\/:*?"<>|').strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+
+    if part_num is None:
+        return cleaned[:max_len].strip()
+
+    tag = f"p{part_num:02d}"
+    closing = ""
+    if cleaned.endswith(" )") and re.search(r"(?:^|\s)\d+\s+\(\s", cleaned):
+        closing = " )"
+    elif cleaned.endswith(")") and " - (" in cleaned:
+        closing = ")"
+
+    inner = cleaned[:-len(closing)] if closing else cleaned
+    inner = _BILI_PART_TOKEN_RE.sub("", inner)
+    inner = re.sub(r"\(\s*\)|\[\s*\]", "", inner)
+    inner = re.sub(r"\s{2,}", " ", inner).strip()
+
+    suffix = f" {tag}{closing}"
+    avail = max(1, max_len - len(suffix))
+    body = inner[:avail].rstrip(" -_.")
+    result = f"{body}{suffix}".strip()
+    return result[:max_len].strip()
+
+
 def is_youtube_url(url):
     u = (url or "").lower()
     return "youtube.com" in u or "youtu.be" in u

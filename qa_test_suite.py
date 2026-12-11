@@ -335,6 +335,58 @@ class TestYouTubeRegression(unittest.TestCase):
                 self.skipTest(f"YouTube live rate limit / bot check: {e}")
             raise
 
+    def test_youtube_cookies_not_retried_twice_after_reload_error(self):
+        """YouTube đã thử cookies.txt thất bại rồi thì fallback auth không thử lại cookies.txt lần 2."""
+        from unittest.mock import patch, MagicMock
+
+        cookie_path = os.path.join(self.tmpdir, "cookies.txt")
+        with open(cookie_path, "w", encoding="utf-8") as f:
+            f.write("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tFALSE\t1999999999\tSID\tabcdef123456\n")
+
+        seen_calls = []
+
+        def fake_ydl(opts):
+            seen_calls.append(dict(opts))
+            ydl = MagicMock()
+            ydl.__enter__.return_value = ydl
+            ydl.download.side_effect = Exception("ERROR: [youtube] test: The page needs to be reloaded.")
+            return ydl
+
+        w = DownloadWorker(self.yt_url, {"title": "YT Reload Test", "output_path": self.tmpdir, "browser": "Chrome"})
+        w.cookies_file_path = cookie_path
+        errors = []
+        w.task_error.connect(lambda e: errors.append(e))
+        with patch("download_worker.yt_dlp.YoutubeDL", side_effect=fake_ydl):
+            w.run()
+
+        cookiefile_attempts = [o for o in seen_calls if o.get("cookiefile") == cookie_path]
+        # Tối đa 1 lần chính + 1 lần auto-fallback (không lặp lại vòng cookies.txt ở giai đoạn post-auth)
+        self.assertEqual(len(cookiefile_attempts), 2)
+        self.assertTrue(any(o.get("cookiesfrombrowser") == ("chrome",) for o in seen_calls))
+        self.assertEqual(len(errors), 1)
+
+    def test_youtube_auto_fallback_drops_player_skip_and_chunks(self):
+        """[YOUTUBE AUTO-FALLBACK] kích hoạt với 'The page needs to be reloaded' và hạ về đơn luồng."""
+        from unittest.mock import patch
+
+        seen = []
+
+        def fake_execute(opts, out_path, url):
+            seen.append(dict(opts))
+            if len(seen) == 1:
+                raise Exception("ERROR: [youtube] abc: The page needs to be reloaded.")
+            return []
+
+        w = DownloadWorker(self.yt_url, {"title": "YT Fallback Test", "output_path": self.tmpdir})
+        opts = w.get_base_opts(self.tmpdir)
+        with patch.object(w, "_execute_ydl_attempt", side_effect=fake_execute):
+            w.download_with_format_fallback(opts)
+
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[1].get("concurrent_fragment_downloads"), 1)
+        self.assertNotIn("http_chunk_size", seen[1])
+        self.assertNotIn("extractor_args", seen[1])
+
 
 class TestBilibiliRegression(unittest.TestCase):
     """Kiểm tra các cơ chế của Bilibili không bị ảnh hưởng hay hồi quy."""

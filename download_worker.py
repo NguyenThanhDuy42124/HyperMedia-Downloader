@@ -1,5 +1,6 @@
 import glob
 import os
+import re
 import sys
 import time
 
@@ -30,7 +31,17 @@ from app_constants import (
     cookies_file,
 )
 from logger import MyLogger, app_logger
-from site_utils import detect_site, is_bilibili_url, is_youtube_url, normalize_url, is_drama_url
+from site_utils import (
+    detect_site,
+    is_bilibili_url,
+    is_bilibili_single_video_url,
+    is_youtube_url,
+    normalize_url,
+    is_drama_url,
+    extract_bilibili_identity,
+    normalize_bilibili_part_title,
+    truncate_stem_preserving_part,
+)
 
 try:
     from bilibili_patch import patch_bilibili_anti_throttling, patch_bilibili_extractor
@@ -145,6 +156,9 @@ class DownloadWorker(QThread):
         allow_duplicates = self.options.get("allow_duplicates", False)
 
         has_title = bool(raw and raw != "Unknown")
+        _, bili_part = extract_bilibili_identity(self.url) if is_bilibili_url(self.url) else (None, None)
+        if has_title and bili_part is not None:
+            raw = normalize_bilibili_part_title(raw, self.url)
         target_name = film_name if film_name else raw
         has_name = bool(target_name and target_name != "Unknown")
 
@@ -189,13 +203,13 @@ class DownloadWorker(QThread):
             safe_title = None
             out_tmpl = f"{out_path}/{title}.%(ext)s"
         else:
-            safe_title = "".join(c for c in title if c not in r'\/:*?"<>|').strip()[:140]
+            safe_title = truncate_stem_preserving_part(title, bili_part, max_len=140)
             if not safe_title:
                 safe_title = "video"
 
             # Xử lý tự động thêm Dup1, Dup2... nếu cho phép tải trùng
             if allow_duplicates:
-                exts = ["mp4", "mp3", "mkv", "webm", "part"]
+                exts = ["mp4", "mp3", "mkv", "webm", "part", "mp4.part", "mkv.part", "webm.part"]
                 exists = any(os.path.exists(os.path.join(out_path, f"{safe_title}.{ext}")) for ext in exts)
                 if exists:
                     dup_idx = 1
@@ -294,6 +308,8 @@ class DownloadWorker(QThread):
                     "fnval": [4048]
                 }
             }
+            if is_bilibili_single_video_url(self.url):
+                opts["noplaylist"] = True
         return opts
 
     def _check_warnings_for_issues(self):
@@ -432,6 +448,154 @@ class DownloadWorker(QThread):
         except Exception:
             pass
 
+    _FINAL_MEDIA_EXTS = {".mp4", ".mkv", ".webm", ".mp3", ".m4a", ".mov", ".flv", ".ts"}
+    _INTERMEDIATE_TRACK_RE = re.compile(r"\.f\d+\.[a-z0-9]{1,5}$", re.I)
+
+    @classmethod
+    def _is_valid_final_media_file(cls, filepath):
+        if not filepath or not os.path.isfile(filepath):
+            return False
+        try:
+            if os.path.getsize(filepath) <= 0:
+                return False
+        except OSError:
+            return False
+        name_l = os.path.basename(filepath).lower()
+        if ".part-frag" in name_l or name_l.endswith((".part", ".ytdl", ".temp", ".tmp", ".aria2")):
+            return False
+        if cls._INTERMEDIATE_TRACK_RE.search(name_l):
+            return False
+        _, ext = os.path.splitext(name_l)
+        return ext in cls._FINAL_MEDIA_EXTS
+
+    @staticmethod
+    def _snapshot_dir_entries(out_path):
+        snap = {}
+        if not out_path or not os.path.isdir(out_path):
+            return snap
+        try:
+            with os.scandir(out_path) as it:
+                for entry in it:
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            st = entry.stat(follow_symlinks=False)
+                            snap[os.path.normcase(os.path.abspath(entry.path))] = (
+                                st.st_mtime_ns,
+                                st.st_size,
+                                getattr(st, "st_ino", 0),
+                                st.st_ctime_ns,
+                            )
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return snap
+
+    @classmethod
+    def _was_written_in_attempt(cls, candidate_path, before_snap):
+        if not cls._is_valid_final_media_file(candidate_path):
+            return False
+        norm_p = os.path.normcase(os.path.abspath(candidate_path))
+        try:
+            st = os.stat(candidate_path)
+            cur = (st.st_mtime_ns, st.st_size, getattr(st, "st_ino", 0), st.st_ctime_ns)
+        except OSError:
+            return False
+        prev = before_snap.get(norm_p)
+        return prev is None or cur != prev
+
+    def _verify_attempt_output(self, out_path, before_snap, pp_paths, prog_paths):
+        # 1. Đường dẫn đích cuối do postprocessor (merge/remux) báo về
+        for p in reversed(pp_paths):
+            if self._was_written_in_attempt(p, before_snap):
+                return p
+
+        # 2. Đường dẫn cuối do progress_hook báo finished (không phải track .fXXX)
+        for p in reversed(prog_paths):
+            if self._was_written_in_attempt(p, before_snap):
+                return p
+
+        # 3. Kiểm tra đường dẫn cuối trong thư mục đích thuộc đúng job hiện tại
+        expected_bases = set()
+        if getattr(self, "exact_file_stem", None):
+            expected_bases.add(os.path.normcase(os.path.basename(self.exact_file_stem).rstrip(" .")))
+        for p in list(pp_paths) + list(prog_paths):
+            b = os.path.splitext(os.path.basename(p))[0]
+            b = re.sub(r"\.f\d+$", "", b, flags=re.I)
+            if b:
+                expected_bases.add(os.path.normcase(b.rstrip(" .")))
+
+        after_snap = self._snapshot_dir_entries(out_path)
+        for norm_p, cur in after_snap.items():
+            prev = before_snap.get(norm_p)
+            if prev is not None and cur == prev:
+                continue
+            if not self._is_valid_final_media_file(norm_p):
+                continue
+            cand_base = os.path.normcase(os.path.splitext(os.path.basename(norm_p))[0].rstrip(" ."))
+            if not expected_bases or cand_base in expected_bases:
+                return norm_p
+
+        raise RuntimeError(
+            "Không tạo được file đầu ra hợp lệ (playlist rỗng, chỉ có track trung gian hoặc lỗi merge/remux)"
+        )
+
+    def _execute_ydl_attempt(self, opts, out_path, target_url=None):
+        if not self._is_running:
+            raise yt_dlp.utils.DownloadError("Stopped by user")
+
+        before_snap = self._snapshot_dir_entries(out_path)
+        pp_paths = []
+        prog_paths = []
+
+        attempt_opts = dict(opts)
+        orig_prog_hooks = list(attempt_opts.get("progress_hooks") or [])
+
+        def _attempt_prog_hook(d):
+            if d and d.get("status") == "finished":
+                fn = d.get("filename") or (d.get("info_dict") or {}).get("filepath")
+                if fn:
+                    prog_paths.append(fn)
+            self.progress_hook(d)
+
+        if self.progress_hook in orig_prog_hooks:
+            attempt_opts["progress_hooks"] = [
+                _attempt_prog_hook if h == self.progress_hook else h for h in orig_prog_hooks
+            ]
+        else:
+            attempt_opts["progress_hooks"] = orig_prog_hooks + [_attempt_prog_hook]
+
+        orig_pp_hooks = list(attempt_opts.get("postprocessor_hooks") or [])
+
+        def _attempt_pp_hook(d):
+            for h in orig_pp_hooks:
+                h(d)
+            if d and d.get("status") == "finished":
+                info_d = d.get("info_dict") or {}
+                fp = info_d.get("filepath") or info_d.get("_filename") or info_d.get("filename")
+                if fp:
+                    pp_paths.append(fp)
+
+        attempt_opts["postprocessor_hooks"] = orig_pp_hooks + [_attempt_pp_hook]
+
+        dl_url = target_url or self.url
+        with yt_dlp.YoutubeDL(attempt_opts) as ydl:
+            ret = ydl.download([dl_url])
+
+        if not self._is_running:
+            raise yt_dlp.utils.DownloadError("Stopped by user")
+
+        if isinstance(ret, int) and not isinstance(ret, bool) and ret != 0:
+            raise RuntimeError(f"yt-dlp trả về mã lỗi {ret}")
+
+        return self._verify_attempt_output(out_path, before_snap, pp_paths, prog_paths)
+
+    def _emit_finished_or_stopped(self):
+        if not self._is_running:
+            self.task_stopped.emit()
+        else:
+            self.task_finished.emit()
+
     def download_with_format_fallback(self, opts):
         n_threads = opts.get("concurrent_fragment_downloads", 1)
         out_path = self.options.get("output_path", "downloads")
@@ -444,10 +608,11 @@ class DownloadWorker(QThread):
         self._cleanup_my_part_files(out_path)
 
         try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.download([self.url])
+            self._execute_ydl_attempt(opts, out_path, self.url)
         except Exception as e:
             err_str = str(e) or ""
+            if not self._is_running or "Stopped by user" in err_str:
+                raise
             is_bilibili = "bilibili.com" in self.url.lower()
             if is_bilibili and ("702450" in err_str or "bytes read" in err_str or "more expected" in err_str or "Giving up after" in err_str):
                 self.cookie_refresh_requested.emit("bilibili.com", "bilibili_702450_or_cdn_block")
@@ -463,8 +628,7 @@ class DownloadWorker(QThread):
                 ]
                 self._cleanup_my_part_files(out_path)
                 try:
-                    with yt_dlp.YoutubeDL(av1_opts) as ydl:
-                        ydl.download([self.url])
+                    self._execute_ydl_attempt(av1_opts, out_path, self.url)
                     return
                 except Exception as av1_err:
                     safe_print(f"[AV1 FALLBACK ERROR] Luồng AV1 cũng không tải được: {av1_err}")
@@ -478,15 +642,23 @@ class DownloadWorker(QThread):
                 safe_opts["concurrent_fragment_downloads"] = 1
                 safe_opts["overwrites"] = True
                 self._cleanup_my_part_files(out_path)
-                with yt_dlp.YoutubeDL(safe_opts) as ydl:
-                    ydl.download([self.url])
+                self._execute_ydl_attempt(safe_opts, out_path, self.url)
                 return
 
             is_youtube = is_youtube_url(self.url)
-            if is_youtube and ("403" in err_str or "Forbidden" in err_str or "Requested format" in err_str or "n_challenge" in err_str):
+            if is_youtube and (
+                "403" in err_str
+                or "Forbidden" in err_str
+                or "Requested format" in err_str
+                or "n_challenge" in err_str
+                or "n challenge" in err_str
+                or "The page needs to be reloaded" in err_str
+            ):
                 safe_print("[YOUTUBE AUTO-FALLBACK] YouTube hạn chế stream (HTTP 403 hoặc Cipher)! Kích hoạt luồng fallback chuẩn...")
                 yt_opts = dict(opts)
-                yt_opts["extractor_args"] = {"youtube": {"player_skip": ["configs"]}}
+                yt_opts.pop("extractor_args", None)
+                yt_opts.pop("http_chunk_size", None)
+                yt_opts["concurrent_fragment_downloads"] = 1
                 yt_opts["source_address"] = "0.0.0.0"
                 js_runtime = get_js_runtime()
                 if js_runtime:
@@ -495,8 +667,7 @@ class DownloadWorker(QThread):
                 yt_opts["merge_output_format"] = "mp4"
                 self._cleanup_my_part_files(out_path)
                 try:
-                    with yt_dlp.YoutubeDL(yt_opts) as ydl:
-                        ydl.download([self.url])
+                    self._execute_ydl_attempt(yt_opts, out_path, self.url)
                     return
                 except Exception as yt_err:
                     safe_print(f"[YOUTUBE FALLBACK ERROR] {yt_err}")
@@ -537,8 +708,7 @@ class DownloadWorker(QThread):
                 relaxed.pop("postprocessors", None)
                 self._logger = MyLogger()
                 relaxed["logger"] = self._logger
-                with yt_dlp.YoutubeDL(relaxed) as ydl:
-                    ydl.download([self.url])
+                self._execute_ydl_attempt(relaxed, out_path, self.url)
                 return
             raise
 
@@ -583,8 +753,7 @@ class DownloadWorker(QThread):
                 self.download_with_format_fallback(opts)
                 return True
             except Exception as e:
-                if "Stopped by user" in str(e):
-                    self.task_stopped.emit()
+                if not self._is_running or "Stopped by user" in str(e):
                     return False
                 issue = self._check_warnings_for_issues()
                 if issue == "expired_cookies":
@@ -1017,6 +1186,9 @@ class DownloadWorker(QThread):
                 os.makedirs(out_path)
 
             if self.options.get("skip_existing") and self._file_exists(out_path):
+                if not self._is_running:
+                    self.task_stopped.emit()
+                    return
                 self.status_update.emit("File đã có sẵn, bỏ qua...")
                 self.task_finished.emit()
                 return
@@ -1024,8 +1196,10 @@ class DownloadWorker(QThread):
             browser_setting = self.options.get("browser", "Auto")
             success = False
             auth_error_encountered = False
+            youtube_cookies_tried = False
 
             if not self._is_running:
+                self.task_stopped.emit()
                 return
 
             # === Phim ngắn (Short Drama Downloader: Hongguo, DramaBox, KissKH, MiniApp Douyin, v.v.) ===
@@ -1075,16 +1249,17 @@ class DownloadWorker(QThread):
                                 video_title = self.options.get("title", "") or f"douyin_{vid}"
                                 _, out_tmpl = self._resolve_filename(out_path, raw_title=video_title)
                                 opts["outtmpl"] = out_tmpl
-                                with yt_dlp.YoutubeDL(opts) as ydl:
-                                    ydl.download([direct_1080_url])
-                                self.task_finished.emit()
+                                self._execute_ydl_attempt(opts, out_path, direct_1080_url)
+                                self._emit_finished_or_stopped()
                                 return
                         except Exception as e:
+                            if not self._is_running or "Stopped by user" in str(e):
+                                self.task_stopped.emit()
+                                return
                             safe_print(f"[Douyin 1080p] Luồng 1080p không khả dụng, fallback: {e}")
 
             # Douyin: uu tien cookies de dat dung chat luong VIP da chon.
-            # Bilibili: KHONG dung cookie cho tai khoan free - Bilibili cap free account xuong 480P
-            # trong khi anonymous duoc 1080P. Chi dung cookie neu la VIP (se detect qua format check).
+            # Bilibili: chỉ dùng cookie nếu probe xác nhận có >=1080p; tách rõ ca dưới 1080p vs chưa xác định.
             if "douyin.com" in self.url and cookies_valid:
                 init_msg = f"TH:16|TIME:00:00:00|DL:Đang chuẩn bị...|SPD:Kết nối 16 luồng VIP...|ETA:Đang giải mã..."
                 self.status_update.emit(init_msg)
@@ -1094,11 +1269,11 @@ class DownloadWorker(QThread):
                     self.apply_format_options(opts)
                     opts["cookiefile"] = self.cookies_file_path
                     self.download_with_format_fallback(opts)
-                    self.task_finished.emit()
+                    self._emit_finished_or_stopped()
                     return
                 except Exception as e:
                     err_str = str(e) or ""
-                    if "Stopped by user" in err_str:
+                    if not self._is_running or "Stopped by user" in err_str:
                         self.task_stopped.emit()
                         return
                     issue = self._check_warnings_for_issues()
@@ -1109,52 +1284,61 @@ class DownloadWorker(QThread):
                     else:
                         print(f"[Download] cookies.txt thất bại, thử anonymous...: {err_str[:120]}")
             elif is_bilibili_url(self.url) and cookies_valid:
-                # Kiem tra nhanh: cookie co cho 1080P khong? (neu co = VIP, neu khong = free account)
+                # Probe chat luong cookie Bilibili (luon bat noplaylist cho 1 video Bilibili)
+                probe_state = "unknown"  # "has_1080p" | "below_1080p" | "unknown"
                 try:
-                    check_opts = {"quiet": True, "extractor_args": {"bilibili": {"fnval": [4048]}},
-                                  "cookiefile": self.cookies_file_path}
+                    check_opts = {
+                        "quiet": True,
+                        "extractor_args": {"bilibili": {"fnval": [4048]}},
+                        "cookiefile": self.cookies_file_path,
+                    }
+                    if is_bilibili_single_video_url(self.url):
+                        check_opts["noplaylist"] = True
                     with yt_dlp.YoutubeDL(check_opts) as _ydl:
                         _info = _ydl.extract_info(self.url, download=False)
-                        _heights = [f.get("height", 0) for f in _info.get("formats", []) if f.get("height")]
-                        _has_1080p = any(h >= 1080 for h in _heights)
+                        if isinstance(_info, dict) and _info.get("_type") not in ("playlist", "multi_video"):
+                            _fmts = _info.get("formats") or []
+                            _heights = [f.get("height", 0) for f in _fmts if isinstance(f, dict) and f.get("height")]
+                            if _heights:
+                                probe_state = "has_1080p" if any(h >= 1080 for h in _heights) else "below_1080p"
                 except Exception:
-                    _has_1080p = False
+                    probe_state = "unknown"
 
-                if _has_1080p:
-                    # VIP cookie -> su dung de mo khoa 4K/1080P60
-                    print(f"[Download] Bilibili VIP cookie xac nhan - dung cookie cho {self.url}")
+                if probe_state == "has_1080p":
+                    print(f"[Download] Bilibili VIP/1080p cookie xac nhan - dung cookie cho {self.url}")
                     opts = self.get_base_opts(out_path)
                     self.apply_format_options(opts)
                     opts["cookiefile"] = self.cookies_file_path
                     try:
                         self.download_with_format_fallback(opts)
-                        self.task_finished.emit()
+                        self._emit_finished_or_stopped()
                         return
                     except Exception as e:
                         err_str = str(e) or ""
-                        if "Stopped by user" in err_str:
+                        if not self._is_running or "Stopped by user" in err_str:
                             self.task_stopped.emit()
                             return
-                        print(f"[Download] Bilibili VIP cookie that bai, thu anonymous: {err_str[:120]}")
+                        print(f"[Download] Bilibili cookie that bai, thu anonymous: {err_str[:120]}")
+                elif probe_state == "below_1080p":
+                    print("[Download] Bilibili: phien cookie hien khong tra 1080p. Dung anonymous de thu lay 1080P...")
                 else:
-                    # Free account cookie lam giam chat luong -> bo cookie, dung anonymous
-                    print("[Download] Bilibili: tai khoan free phat hien (cookie giam chat luong). Dung anonymous de lay 1080P...")
-                    # Tiep tuc xuong anonymous flow ben duoi
+                    print("[Download] Bilibili: chua xac dinh duoc chat luong cookie (thieu format hoac loi probe). Thu anonymous...")
             elif is_youtube_url(self.url) and cookies_valid:
                 # YouTube: Dùng cookies trực tiếp giúp bypass bot-check / sign-in, mở khóa video 1080p+, tốc độ tối đa
                 init_msg = "TH:8|TIME:00:00:00|DL:Đang chuẩn bị...|SPD:Kết nối Google CDN (Cookies)...|ETA:Đang giải mã..."
                 self.status_update.emit(init_msg)
                 print(f"[Download] Dùng cookies YouTube cho {self.url}...")
+                youtube_cookies_tried = True
                 try:
                     opts = self.get_base_opts(out_path)
                     self.apply_format_options(opts)
                     opts["cookiefile"] = self.cookies_file_path
                     self.download_with_format_fallback(opts)
-                    self.task_finished.emit()
+                    self._emit_finished_or_stopped()
                     return
                 except Exception as e:
                     err_str = str(e) or ""
-                    if "Stopped by user" in err_str:
+                    if not self._is_running or "Stopped by user" in err_str:
                         self.task_stopped.emit()
                         return
                     issue = self._check_warnings_for_issues()
@@ -1174,7 +1358,7 @@ class DownloadWorker(QThread):
                 success = True
             except Exception as e:
                 err_str = str(e) or ""
-                if "Stopped by user" in err_str:
+                if not self._is_running or "Stopped by user" in err_str:
                     self.task_stopped.emit()
                     return
                 if "n-challenge" in err_str or "Deno" in err_str:
@@ -1183,7 +1367,8 @@ class DownloadWorker(QThread):
                 if err_str and any(
                     x in err_str
                     for x in ["Sign in", "Private video", "403", "login",
-                              "members-only", "Join this channel", "HTTP Error"]
+                              "members-only", "Join this channel", "HTTP Error",
+                              "The page needs to be reloaded"]
                 ):
                     print(f"[Download] Cần xác thực: {err_str[:80]}...")
                     auth_error_encountered = True
@@ -1192,7 +1377,7 @@ class DownloadWorker(QThread):
                     return
 
             if success:
-                self.task_finished.emit()
+                self._emit_finished_or_stopped()
                 return
 
             if browser_setting == "None":
@@ -1201,53 +1386,58 @@ class DownloadWorker(QThread):
 
             if auth_error_encountered:
                 if not self._is_running:
+                    self.task_stopped.emit()
                     return
 
-                cookies_tried = False
-                cookies_valid, cookies_status = self._validate_cookies_file()
-                if cookies_valid:
-                    cookies_tried = True
-                    self.status_update.emit("Đang dùng file cookies.txt...")
-                    print("[Download] Dùng file cookies.txt")
-                    try:
-                        opts = self.get_base_opts(out_path)
-                        self.apply_format_options(opts)
-                        opts["cookiefile"] = self.cookies_file_path
-                        self.download_with_format_fallback(opts)
-                        issue = self._check_warnings_for_issues()
-                        if issue == "expired_cookies":
-                            print("[WARNING] Cookies expired but download succeeded (public video)")
-                        self.task_finished.emit()
-                        return
-                    except Exception as e:
-                        if "Stopped by user" in str(e):
-                            self.task_stopped.emit()
+                cookies_tried = youtube_cookies_tried
+                if not youtube_cookies_tried:
+                    cookies_valid, cookies_status = self._validate_cookies_file()
+                    if cookies_valid:
+                        cookies_tried = True
+                        self.status_update.emit("Đang dùng file cookies.txt...")
+                        print("[Download] Dùng file cookies.txt")
+                        try:
+                            opts = self.get_base_opts(out_path)
+                            self.apply_format_options(opts)
+                            opts["cookiefile"] = self.cookies_file_path
+                            self.download_with_format_fallback(opts)
+                            issue = self._check_warnings_for_issues()
+                            if issue == "expired_cookies":
+                                print("[WARNING] Cookies expired but download succeeded (public video)")
+                            self._emit_finished_or_stopped()
                             return
-                        err_str = str(e) or ""
-                        issue = self._check_warnings_for_issues()
-                        if issue == "expired_cookies":
-                            print("[Download] cookies.txt hết hạn, thử cookie trình duyệt...")
-                        elif err_str and any(
-                            x in err_str for x in ["members-only", "Join this channel"]
-                        ):
-                            self.task_error.emit(
-                                "Video dành cho thành viên. Cần tài khoản có membership."
-                            )
-                            return
-                        elif "n-challenge" in err_str or "Deno" in err_str:
-                            self.task_error.emit(err_str[:200])
-                            return
-                        else:
-                            print(f"[Download] cookies.txt thất bại: {err_str[:150]}")
-                elif cookies_status in ("not_found", "empty", "no_auth_cookies", "no_known_site"):
-                    pass
-                else:
-                    print(f"[Download] cookies.txt lỗi: {cookies_status}")
+                        except Exception as e:
+                            if not self._is_running or "Stopped by user" in str(e):
+                                self.task_stopped.emit()
+                                return
+                            err_str = str(e) or ""
+                            issue = self._check_warnings_for_issues()
+                            if issue == "expired_cookies":
+                                print("[Download] cookies.txt hết hạn, thử cookie trình duyệt...")
+                            elif err_str and any(
+                                x in err_str for x in ["members-only", "Join this channel"]
+                            ):
+                                self.task_error.emit(
+                                    "Video dành cho thành viên. Cần tài khoản có membership."
+                                )
+                                return
+                            elif "n-challenge" in err_str or "Deno" in err_str:
+                                self.task_error.emit(err_str[:200])
+                                return
+                            else:
+                                print(f"[Download] cookies.txt thất bại: {err_str[:150]}")
+                    elif cookies_status in ("not_found", "empty", "no_auth_cookies", "no_known_site"):
+                        pass
+                    else:
+                        print(f"[Download] cookies.txt lỗi: {cookies_status}")
 
                 if browser_setting != "None":
                     browsers = self._resolve_browsers(browser_setting)
                     if self._try_browser_cookies(out_path, browsers):
-                        self.task_finished.emit()
+                        self._emit_finished_or_stopped()
+                        return
+                    if not self._is_running:
+                        self.task_stopped.emit()
                         return
 
                 if cookies_tried:
@@ -1293,7 +1483,8 @@ class DownloadWorker(QThread):
             "av1": ["webm", "mkv", "mp4"],
         }.get(file_type, ["mp4", "mp3", "mkv", "webm"])
         for ext in exts:
-            if os.path.exists(os.path.join(out_path, f"{title}.{ext}")):
+            cand = os.path.join(out_path, f"{title}.{ext}")
+            if self._is_valid_final_media_file(cand):
                 return True
         return False
 

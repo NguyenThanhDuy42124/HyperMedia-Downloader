@@ -290,10 +290,11 @@ def patch_bilibili_anti_throttling():
                     })
                 res = self.playlist_result(entries, bvid, title)
             else:
-                selected_page = pages[p_param - 1] if (p_param and p_param <= len(pages)) else (pages[0] if pages else {})
+                eff_p = p_param if (p_param and 1 <= p_param <= len(pages)) else 1
+                selected_page = pages[eff_p - 1] if pages else {}
                 cid = selected_page.get("cid") or view_data.get("cid")
-                if p_param and len(pages) > 1:
-                    title = f"{title} p{p_param:02d} {selected_page.get('part', '')}".strip()
+                if len(pages) > 1:
+                    title = f"{title} p{eff_p:02d} {selected_page.get('part', '')}".strip()
 
                 play_info = self._download_playinfo(bvid, cid, headers=headers)
                 formats = self.extract_formats(play_info) if play_info else []
@@ -327,10 +328,20 @@ def patch_bilibili_anti_throttling():
             video_ref = res.get("webpage_url") or url or "https://www.bilibili.com/"
             if "formats" in res:
                 _patch_formats(res.get("formats", []), video_ref)
-            elif "entries" in res:
-                for entry in res.get("entries", []):
-                    if isinstance(entry, dict) and "formats" in entry:
-                        _patch_formats(entry.get("formats", []), video_ref)
+            elif res.get("entries") is not None:
+                raw_entries = res["entries"]
+                if isinstance(raw_entries, list):
+                    for entry in raw_entries:
+                        if isinstance(entry, dict) and "formats" in entry:
+                            _patch_formats(entry.get("formats", []), video_ref)
+                else:
+                    def _iter_patched_entries(entries_iter, ref_url):
+                        for entry in entries_iter:
+                            if isinstance(entry, dict) and "formats" in entry:
+                                _patch_formats(entry.get("formats", []), ref_url)
+                            yield entry
+
+                    res["entries"] = _iter_patched_entries(raw_entries, video_ref)
 
         return res
 

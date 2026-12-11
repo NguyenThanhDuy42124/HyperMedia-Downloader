@@ -98,6 +98,12 @@ from logger import app_logger, clean_ansi
 from models import VideoListModel, VideoRoles
 from scan_worker import ScanWorker
 from session_store import load_session, save_session
+from site_utils import (
+    is_bilibili_url,
+    is_drama_url,
+    extract_bilibili_identity,
+    normalize_bilibili_part_title,
+)
 from thumbnail_loader import ThumbnailPool
 from lucide_icons import get_lucide_icon, get_lucide_pixmap
 
@@ -1158,14 +1164,32 @@ class YoutubeDownloaderApp(QMainWindow):
         ts = time.strftime("%H:%M:%S")
         escaped = html.escape(clean)
 
-        # Tự động phát hiện phân loại log để gắn Badge & Màu sắc chuyên nghiệp
+        # Tự động phát hiện phân loại log: ưu tiên nhãn mức log tường minh trước từ khóa trong nội dung
         u = clean.upper()
-        if "[ERROR]" in u or "[DOWNLOAD ERROR]" in u or "EXCEPTION" in u or ("ERR" in u and "ERROR" in u):
+        explicit_err_tags = (
+            "[ERROR]",
+            "[DOWNLOAD ERROR]",
+            "[CRITICAL WORKER ERROR]",
+            "[THUMBNAIL ERROR]",
+            "[SCAN ERROR]",
+            "[RETRY FAILED]",
+        )
+        explicit_warn_tags = (
+            "[WARNING]",
+            "[WARN]",
+            "[FALLBACK]",
+            "[RETRY LOG]",
+            "[AV1 AUTO-FALLBACK]",
+        )
+        if any(tag in u for tag in explicit_err_tags):
             badge = '<span style="background:#5c1010; color:#ff8080; padding:1px 6px; border-radius:3px; font-weight:bold; font-size:10px;">ERROR</span>'
             msg_color = "#ff9999"
-        elif "[WARNING]" in u or "[WARN]" in u or "[FALLBACK]" in u or "[RETRY" in u:
+        elif any(tag in u for tag in explicit_warn_tags):
             badge = '<span style="background:#4d2c00; color:#ffc107; padding:1px 6px; border-radius:3px; font-weight:bold; font-size:10px;">WARN</span>'
             msg_color = "#ffe082"
+        elif "EXCEPTION" in u or "TRACEBACK" in u or ("ERR" in u and "ERROR" in u):
+            badge = '<span style="background:#5c1010; color:#ff8080; padding:1px 6px; border-radius:3px; font-weight:bold; font-size:10px;">ERROR</span>'
+            msg_color = "#ff9999"
         elif "SUCCESS" in u or "COMPLETED" in u or "[DONE]" in u or "THÀNH CÔNG" in u:
             badge = '<span style="background:#003d19; color:#00E676; padding:1px 6px; border-radius:3px; font-weight:bold; font-size:10px;">SUCCESS</span>'
             msg_color = "#b9f6ca"
@@ -1404,18 +1428,34 @@ class YoutubeDownloaderApp(QMainWindow):
 
     def add_item(self, t, u, th, heights, formats_list=None, extra_meta=None):
         # Tự động thay thế bằng tiêu đề và thumbnail thật nếu có từ Extension hoặc Clipboard
+        is_bili = is_bilibili_url(u)
         if hasattr(self, "_custom_metadata"):
             meta = self._custom_metadata.get(u)
             if not meta:
-                for k, v in self._custom_metadata.items():
-                    if (k and k in u) or (u and u in k):
-                        meta = v
-                        break
+                if is_bili:
+                    u_vid, u_part = extract_bilibili_identity(u)
+                    if u_vid:
+                        for k, v in self._custom_metadata.items():
+                            if extract_bilibili_identity(k) == (u_vid, u_part):
+                                meta = v
+                                break
+                else:
+                    for k, v in self._custom_metadata.items():
+                        if (k and k in u) or (u and u in k):
+                            meta = v
+                            break
             if meta:
                 if meta.get("title"):
-                    t = meta["title"]
-                if meta.get("thumb"):
+                    # Với Bilibili, ưu tiên title từng phần từ ScanWorker (không để title trang chính ghi đè mất pNN)
+                    if is_bili and t and t != "Unknown":
+                        pass
+                    else:
+                        t = meta["title"]
+                if meta.get("thumb") and (not th or not is_bili):
                     th = meta["thumb"]
+
+        if is_bili and t and t != "Unknown":
+            t = normalize_bilibili_part_title(t, u)
 
         item_dict = {
             "title": t,
@@ -1641,10 +1681,11 @@ class YoutubeDownloaderApp(QMainWindow):
         allow_duplicates = self.chk_allow_dup.isChecked() if hasattr(self, "chk_allow_dup") else False
 
         prov = item.get("provider") or item.get("provider_id") or item.get("platform")
+        is_drama_item = bool(prov or is_drama_url(item.get("url", "")))
         base = {
             "uid": uid,
             "output_path": item.get("output_dir") or self.save_folder,
-            "exact_file_stem": item.get("exact_file_stem"),
+            "exact_file_stem": item.get("exact_file_stem") if is_drama_item else None,
             "series_id": item.get("series_id"),
             "series_name": item.get("series_name"),
             "provider": prov,
@@ -2444,7 +2485,12 @@ class YoutubeDownloaderApp(QMainWindow):
         save_session(self.model.items())
 
     def restore_session(self):
-        for it in load_session():
+        for raw_it in load_session():
+            it = dict(raw_it)
+            if is_bilibili_url(it.get("url", "")) and not it.get("provider") and not is_drama_url(it.get("url", "")):
+                it.pop("exact_file_stem", None)
+                if it.get("title"):
+                    it["title"] = normalize_bilibili_part_title(it["title"], it["url"])
             uid = self.model.add_video(it)
             if it.get("thumb_url"):
                 self.thumb_pool.request(uid, it["thumb_url"])
